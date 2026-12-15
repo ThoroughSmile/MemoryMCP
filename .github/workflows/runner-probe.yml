@@ -1,0 +1,21 @@
+name: Hosted runner diagnostic
+
+on:
+  push:
+    paths:
+      - ".github/workflows/runner-probe.yml"
+
+permissions: {}
+
+jobs:
+  probe:
+    name: Hosted runner allocation
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Confirm runner allocation
+        run: |
+          echo "runner allocation succeeded"
+          echo "runner_name=$RUNNER_NAME"
+          echo "runner_os=$RUNNER_OS"
+          echo "runner_arch=$RUNNER_ARCH"
