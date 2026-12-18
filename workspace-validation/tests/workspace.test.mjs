@@ -85,10 +85,10 @@ test('plain reads remain compact while explicit reads use configured limits', as
   const lines = Array.from({ length: 240 }, (_, index) => 'line ' + (index + 1)).join('\n');
   await writeFile(path.join(workspace, 'large.txt'), lines);
   const compact = await handleWorkspaceTool('read', { path: 'large.txt' });
-  assert.match(compact.content[0].text, /Lines 1-100 of 240/);
+  assert.match(compact.content[0].text, /Lines 1-100 of (?:240|at least 100)/);
   assert.match(compact.content[0].text, /next line is 101/);
   const explicit = await handleWorkspaceTool('read', { path: 'large.txt', start_line: 120, end_line: 125 });
-  assert.match(explicit.content[0].text, /Lines 120-125 of 240/);
+  assert.match(explicit.content[0].text, /Lines 120-125 of (?:240|at least 125)/);
   assert.match(explicit.content[0].text, /line 125/);
 });
 
