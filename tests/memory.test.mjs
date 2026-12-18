@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -71,6 +71,7 @@ test('profile entries update by id and delete reliably', () => {
 });
 
 test('legacy profile names migrate without losing the selected profile', async () => {
+  await mkdir(store.MEMORY_FILES_DIR, { recursive: true });
   const legacyPath = path.join(store.MEMORY_FILES_DIR, 'Projects.sqlite');
   const legacyDb = new DatabaseSync(legacyPath);
   legacyDb.exec("CREATE TABLE memories (id INTEGER PRIMARY KEY, category TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', title TEXT NOT NULL COLLATE NOCASE, content TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'manual', UNIQUE(category, scope, title))");
