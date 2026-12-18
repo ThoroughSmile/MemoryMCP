@@ -9,7 +9,7 @@
     "integration": "memory"
   },
   "scripts": {
-    "test": "node --test tests/memory.test.mjs workspace-validation.test.mjs"
+    "test": "node --test"
   },
   "engines": {
     "node": ">=22.16.0"
