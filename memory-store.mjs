@@ -83,7 +83,14 @@ function readSettings() {
     if (info.isSymbolicLink() || !info.isFile() || info.size > 65536) throw new Error('Memory settings must be a regular file no larger than 64 KB.');
     const value = JSON.parse(readFileSync(SETTINGS_PATH, 'utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Memory settings are invalid.');
-    const activeMemoryFile = safeName(value.activeMemoryFile);
+    const storedName = safeName(value.activeMemoryFile);
+    const legacyNames = {
+      'Personal.sqlite': 'Save File 1.sqlite',
+      'Projects.sqlite': 'Save File 2.sqlite',
+      'Reference.sqlite': 'Save File 3.sqlite',
+    };
+    const activeMemoryFile = legacyNames[storedName] || storedName;
+    if (activeMemoryFile !== storedName) return writeSettings({ activeMemoryFile });
     return { schemaVersion: 3, activeMemoryFile };
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
