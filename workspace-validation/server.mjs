@@ -1,5 +1,5 @@
 import readline from 'node:readline';
-import { handleWorkspaceTool, workspaceTools } from './workspace.mjs';
+import { handleWorkspaceTool, listWorkspaceTools } from './workspace.mjs';
 
 const SERVER_INFO = { name: 'ai-workspace-workspace', version: '1.0.0' };
 const SUPPORTED_PROTOCOLS = new Set(['2025-11-25', '2025-06-18', '2025-03-26']);
