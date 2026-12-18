@@ -20,6 +20,6 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Syntax check
-        run: node --check server.mjs && node --check memory.mjs && node --check memory-store.mjs
+        run: node --check server.mjs && node --check memory.mjs && node --check memory-store.mjs && node --check tests/memory.test.mjs && node --check tests/protocol.test.mjs
       - name: Tests
         run: npm test
