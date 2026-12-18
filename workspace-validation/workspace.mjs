@@ -173,16 +173,22 @@ async function resolveInputPath(value, settings) {
 async function existingPath(value, settings) {
   const candidate = await resolveInputPath(value, settings);
   const actual = await realpath(candidate);
-  if (settings.accessMode === 'restricted' && !within(settings.allowedRoot, actual)) {
-    throw new Error('Access denied: the resolved path is outside the selected restricted folder.');
+  if (settings.accessMode === 'restricted') {
+    const canonicalRoot = await realpath(settings.allowedRoot);
+    if (!within(canonicalRoot, actual)) {
+      throw new Error('Access denied: the resolved path is outside the selected restricted folder.');
+    }
   }
   return actual;
 }
 async function newPath(value, settings) {
   const candidate = await resolveInputPath(value, settings);
   const parent = await realpath(path.dirname(candidate));
-  if (settings.accessMode === 'restricted' && !within(settings.allowedRoot, parent)) {
-    throw new Error('Access denied: the destination folder is outside the selected restricted folder.');
+  if (settings.accessMode === 'restricted') {
+    const canonicalRoot = await realpath(settings.allowedRoot);
+    if (!within(canonicalRoot, parent)) {
+      throw new Error('Access denied: the destination folder is outside the selected restricted folder.');
+    }
   }
   const target = path.join(parent, path.basename(candidate));
   try {
