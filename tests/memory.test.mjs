@@ -69,6 +69,21 @@ test('profile entries update by id and delete reliably', () => {
   assert.deepEqual(store.deleteMemory(fileName, created.id), { deleted: true });
 });
 
+test('legacy profile names migrate without losing the selected profile', async () => {
+  const legacyPath = path.join(store.MEMORY_FILES_DIR, 'Projects.sqlite');
+  const legacyDb = new store.DatabaseSync(legacyPath);
+  legacyDb.exec("CREATE TABLE memories (id INTEGER PRIMARY KEY, category TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', title TEXT NOT NULL COLLATE NOCASE, content TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'manual', UNIQUE(category, scope, title))");
+  legacyDb.close();
+  await import('node:fs/promises').then(({ writeFile }) => writeFile(
+    store.SETTINGS_PATH,
+    JSON.stringify({ schemaVersion: 2, activeMemoryFile: 'Projects.sqlite' }),
+  ));
+  store.initializeMemoryHome();
+  assert.equal(store.getActiveMemory().fileName, 'Save File 2.sqlite');
+  const settings = JSON.parse(await import('node:fs/promises').then(({ readFile }) => readFile(store.SETTINGS_PATH, 'utf8')));
+  assert.equal(settings.activeMemoryFile, 'Save File 2.sqlite');
+});
+
 test.after(async () => {
   delete process.env.AI_WORKSPACE_DATA_DIR;
   await rm(root, { recursive: true, force: true });
