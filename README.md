@@ -1,6 +1,6 @@
 # AI Workspace — Memory MCP
 
-An independent, local-first Model Context Protocol server for durable memory profiles. It is designed to integrate cleanly with AI Workspace but speaks standard MCP over stdio and can be used by other compatible clients.
+An independent, local-first Model Context Protocol server for durable memory profiles. It is designed to integrate with AI Workspace but speaks standard MCP over stdio and can be used by other compatible clients.
 
 ## Tools
 
@@ -9,7 +9,7 @@ An independent, local-first Model Context Protocol server for durable memory pro
 | `recall` | Retrieve relevant memories from the currently active profile. |
 | `remember` | Save explicit or automatic durable memories into the active profile. |
 
-The tool names, categories, capture modes, and profile behavior are retained from the previous combined project. Workspace file operations are not part of this server; they live in the separate Workspace MCP.
+The existing tool names, categories, capture modes, and profile behavior are retained. Workspace file operations are intentionally separate and live in the Workspace MCP repository.
 
 ## Requirements and start
 
@@ -17,7 +17,15 @@ The tool names, categories, capture modes, and profile behavior are retained fro
 - Node.js 22.16 or newer.
 - No third-party npm dependencies.
 
-Start with `node server.mjs` or `npm start`. Standard MCP JSON-RPC messages use stdin/stdout; startup diagnostics go to stderr. The server supports MCP initialize, tools/list, tools/call and ping.
+Run `node server.mjs`. The process communicates over standard input/output using MCP JSON-RPC; diagnostics go to stderr. Do not pipe npm's script banner into the protocol stream.
+
+## Add to AI Workspace
+
+1. Clone this repository to a folder on the machine running AI Workspace.
+2. In AI Workspace, open **MCP Servers** and choose **Add local server folder**.
+3. Select the cloned `NEW-TEST-1` project folder. The app detects `aiWorkspace.integration=memory` in package metadata and sets up its shared storage automatically.
+
+The app's Memory screen and this server use the same SQLite profile files. The app owns profile creation, selection, copy and deletion; the MCP exposes only the model-facing `recall` and `remember` tools.
 
 ## Storage
 
@@ -32,21 +40,19 @@ When managed by AI Workspace, the app injects `AI_WORKSPACE_DATA_DIR`. Profiles 
     Save File 3.sqlite
 ```
 
-The same SQLite databases are managed by the AI Workspace Memory screen. The server and app use SQLite WAL mode and a busy timeout so that normal reads and writes can share the profiles. The default profiles cannot be deleted. Additional profiles can be created and removed in the app.
-
 For standalone use, the server stores data in its local `data/memory` directory unless `AI_WORKSPACE_DATA_DIR` or `AI_WORKSPACE_MEMORY_DIR` is set.
 
 ## Memory behavior
 
-- Categories are `general`, `project`, and `progress`.
+- Categories: `general`, `project`, and `progress`.
 - Each profile has its own persistent SQLite database.
-- Entries are updated by ID or by matching category, scope, and title.
-- The active profile is shared by the MCP tools and the app dashboard.
-- `remember` records whether a memory was saved explicitly or captured automatically.
-- Automatic capture remains model-initiated. The server does not passively record complete conversations.
+- Entries update by ID or matching category, scope and title.
+- The active profile is shared by the MCP tools and app dashboard.
+- Saves record whether they were explicit or automatic.
+- Automatic capture is model-initiated; the server does not passively save full conversations.
 
-Automatic capture should be conservative: do not store sensitive details, credentials, secrets, precise identifiers or addresses, private information about other people, speculation, hidden reasoning, or temporary conversation details. When persistence is uncertain, ask first.
+Automatic capture should remain conservative. Do not save sensitive personal information, credentials, secrets, precise identifiers or addresses, private information about other people, speculation, hidden reasoning, or temporary conversation details. Ask before saving when persistence intent is uncertain.
 
 ## Other clients
 
-Add a stdio server using command `node` and args `["/absolute/path/to/server.mjs"]`. No proprietary app API is required.
+Add a stdio MCP using command `node` and args `["/absolute/path/to/server.mjs"]`. No proprietary app API is required.
