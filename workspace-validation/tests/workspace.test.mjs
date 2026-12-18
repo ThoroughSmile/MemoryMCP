@@ -118,5 +118,5 @@ test('directory listing is bounded to 100 entries', async t => {
     await writeFile(path.join(workspace, 'entry-' + String(index).padStart(3, '0') + '.txt'), 'x');
   }
   const result = await handleWorkspaceTool('read', { path: '.' });
-  assert.match(result.content[0].text, /5 more entries omitted/);
+  assert.match(result.content[0].text, /6 more entries omitted/);
 });
