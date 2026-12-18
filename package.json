@@ -1,0 +1,13 @@
+{
+  "name": "ai-workspace-memory-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AI Workspace Memory MCP. Independent, local-first persistent memory profiles.",
+  "aiWorkspace": { "integration": "memory" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=22.16.0" }
+}
