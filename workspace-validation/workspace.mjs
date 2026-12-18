@@ -1,10 +1,13 @@
 import path from 'node:path';
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
   lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile,
 } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_MAX_READ_LINES, DEFAULT_MAX_READ_CHARS, readFileRange, isWithin, invalidateLineIndex, createRepeatGuard } from './workspace-core.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKIP_DIRECTORIES = new Set([
@@ -23,11 +26,20 @@ const SKIP_EXTENSIONS = new Set([
 ]);
 const SEARCH_URL = 'https://html.duckduckgo.com/html/';
 const WEB_RESULT_LIMIT = 8;
+const MAX_DIRECTORY_ENTRIES = 100;
+const MAX_SEARCH_RESULTS = 30;
+const MAX_SEARCH_CHARS = 8_000;
+const MAX_SEARCH_FILES = 5_000;
+const MAX_SEARCH_FILE_BYTES = 1_000_000;
+const DEFAULT_READ_MATCHES = 6;
+const MAX_FOCUSED_READ_CHARS = 8_000;
+const repeatedReads = createRepeatGuard();
+const repeatedSearches = createRepeatGuard();
 
 export const workspaceTools = [
   {
     name: 'read',
-    description: 'List a directory or read a text file. For a large or unfamiliar file, use query to retrieve matching sections with surrounding context; this is preferred over reading the whole file to locate one function or setting. Query matching supports exact phrases and multi-word terms on the same line. Otherwise use start_line/end_line after search has identified relevant lines. A plain read returns at most 100 lines and 8,000 characters; request a specific line range when more is needed. In Restricted mode, relative paths start at the selected folder. In Unrestricted mode, relative paths start at the configured workspace folder; absolute paths can address other locations.',
+    description: 'List a directory or read a text file. For a large or unfamiliar file, use query to retrieve matching sections with surrounding context; this is preferred over reading the whole file to locate one function or setting. Query matching supports exact phrases and multi-word terms on the same line. Otherwise use start_line/end_line after search has identified relevant lines. A plain read returns a compact default of at most 100 lines and 8,000 characters, even when larger workspace limits are configured; request a specific line range when more is needed. Repeated reads use a cached line index. In Restricted mode, relative paths start at the selected folder. In Unrestricted mode, relative paths start at the configured workspace folder; absolute paths can address other locations.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -42,13 +54,13 @@ export const workspaceTools = [
   },
   {
     name: 'search',
-    description: 'Search file names and text contents under a directory, or search one explicitly named file. Matching is case-insensitive: exact phrases match, and multi-word queries also match lines containing every query term in any order. Returns matching file paths, line numbers and snippets. Recursive searches skip generated/dependency folders and common binary formats. In Restricted mode, paths must remain within the selected folder. In Unrestricted mode, relative paths start at the configured workspace folder and absolute paths can address other locations.',
+    description: 'Search file names and text contents under a directory, or search one explicitly named file. Matching is case-insensitive: exact phrases match, and multi-word queries also match lines containing every query term in any order. Returns up to three matching lines per file with nearby context. Recursive searches skip generated/dependency folders, common non-text formats, and files over 1 MB; a directly selected file is streamed regardless of size. In Restricted mode, paths must remain within the selected folder. In Unrestricted mode, relative paths start at the configured workspace folder and absolute paths can address other locations.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', minLength: 1, maxLength: 200 },
         path: { type: 'string', default: '.' },
-        limit: { type: 'integer', minimum: 1, maximum: 1000, default: 20 },
+        limit: { type: 'integer', minimum: 1, maximum: 30, default: 20 },
       },
       required: ['query'],
       additionalProperties: false,
@@ -56,7 +68,7 @@ export const workspaceTools = [
   },
   {
     name: 'edit',
-    description: 'Operator Mode only. Create, overwrite, or precisely replace file contents; create folders; move or rename files; or delete files. This tool refuses every modification in Safe Mode. In Restricted mode, all source and destination paths must remain within the selected folder.',
+    description: 'Operator Mode only. Create, overwrite, or precisely replace file contents; create folders; move or rename files; or delete files. This tool is unavailable in Safe Mode. In Restricted mode, all source and destination paths must remain within the selected folder.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -185,39 +197,115 @@ async function newPath(value, settings) {
 function tokenize(query) {
   return [...new Set(String(query).normalize('NFKC').toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
 }
-function matchingLines(content, query, max = 6) {
-  const needle = query.normalize('NFKC').toLocaleLowerCase();
-  const terms = tokenize(query);
-  const lines = content.split(/\r?\n/);
+async function findTextMatches(filePath, needle, terms, maxMatches = 3) {
+  const input = createReadStream(filePath, { encoding: 'utf8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
   const matches = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const lower = lines[i].normalize('NFKC').toLocaleLowerCase();
-    if (lower.includes(needle) || (terms.length > 1 && terms.every(term => lower.includes(term)))) {
-      matches.push({ lineNumber: i + 1, snippet: lines[i].slice(0, 500) });
-      if (matches.length >= max) break;
+  let lineNumber = 0;
+  try {
+    for await (const line of lines) {
+      lineNumber += 1;
+      const lowerLine = line.normalize('NFKC').toLocaleLowerCase();
+      const phraseIndex = lowerLine.indexOf(needle);
+      const termIndexes = terms.map(term => lowerLine.indexOf(term));
+      const allTermsMatch = terms.length > 1 && termIndexes.every(index => index !== -1);
+      if (phraseIndex !== -1 || allTermsMatch) {
+        const matchIndex = phraseIndex !== -1 ? phraseIndex : Math.min(...termIndexes);
+        const start = Math.max(0, matchIndex - 100);
+        const end = Math.min(line.length, start + 240);
+        const snippet = (start > 0 ? '…' : '') + line.slice(start, end).trim() + (end < line.length ? '…' : '');
+        matches.push({ lineNumber, snippet });
+        if (matches.length >= maxMatches) {
+          lines.close();
+          input.destroy();
+          break;
+        }
+      }
     }
+  } finally {
+    lines.close();
+    input.destroy();
   }
   return matches;
 }
+
+async function walkFiles(startDirectory, state, onFile) {
+  if (state.filesVisited >= MAX_SEARCH_FILES) {
+    state.fileLimitReached = true;
+    return;
+  }
+  if (state.results.length >= state.resultLimit) {
+    state.resultLimitReached = true;
+    return;
+  }
+  let entries;
+  try { entries = await readdir(startDirectory, { withFileTypes: true }); }
+  catch { state.directoriesSkipped += 1; return; }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (state.results.length >= state.resultLimit) {
+      state.resultLimitReached = true;
+      break;
+    }
+    if (state.filesVisited >= MAX_SEARCH_FILES) {
+      state.fileLimitReached = true;
+      break;
+    }
+    if (entry.isSymbolicLink()) continue;
+    const fullPath = path.join(startDirectory, entry.name);
+    if (entry.isDirectory()) {
+      if (SKIP_DIRECTORIES.has(entry.name.toLowerCase())) continue;
+      try {
+        const child = await realpath(fullPath);
+        if (isWithin(state.searchRoot, child)) await walkFiles(child, state, onFile);
+      } catch { state.directoriesSkipped += 1; }
+    } else if (entry.isFile()) {
+      state.filesVisited += 1;
+      await onFile(fullPath, entry.name);
+    }
+  }
+}
+
 async function readTool(args) {
   const settings = await currentSettings();
   const target = await existingPath(args.path || '.', settings);
   const info = await stat(target);
-  const display = settings.accessMode === 'restricted' ? (path.relative(settings.allowedRoot, target) || '.') : target;
+  const display = settings.accessMode === 'restricted'
+    ? (path.relative(settings.allowedRoot, target) || '.') : target;
+
+  if (args.query !== undefined && !info.isFile()) {
+    throw new Error('Query-focused reading requires a text file path. Use search to find files within a folder.');
+  }
   if (info.isDirectory()) {
     const entries = (await readdir(target, { withFileTypes: true }))
       .filter(entry => !entry.isSymbolicLink())
       .sort((a, b) => a.name.localeCompare(b.name));
-    return textResult(display + '\n' + entries.map(entry => (entry.isDirectory() ? '[DIR] ' : '[FILE] ') + entry.name).join('\n'));
+    const shown = entries.slice(0, MAX_DIRECTORY_ENTRIES)
+      .map(entry => (entry.isDirectory() ? '[DIR] ' : '[FILE] ') + entry.name);
+    const suffix = entries.length > MAX_DIRECTORY_ENTRIES
+      ? '\n... ' + (entries.length - MAX_DIRECTORY_ENTRIES) + ' more entries omitted.' : '';
+    return textResult(display + '\n' + shown.join('\n') + suffix);
   }
   if (!info.isFile()) throw new Error('Only folders and regular text files can be read.');
-  const content = await readFile(target, 'utf8');
-  if (content.includes('\u0000')) throw new Error('The selected file appears to be binary and cannot be read as text.');
-  const lines = content.split(/\r?\n/);
+
   if (args.query !== undefined) {
-    if (args.start_line !== undefined || args.end_line !== undefined) throw new Error('Use either query-focused reading or an explicit line range, not both.');
-    const matches = matchingLines(content, String(args.query), 6);
-    if (!matches.length) return textResult(display + '\nNo matching lines found for query: ' + args.query + '.');
+    if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 200) {
+      throw new Error('Query must contain 1 to 200 characters.');
+    }
+    if (args.start_line !== undefined || args.end_line !== undefined) {
+      throw new Error('Use either query-focused reading or an explicit start_line/end_line range, not both.');
+    }
+    const query = args.query.trim();
+    const version = [info.size, info.mtimeMs, info.ctimeMs].join(':');
+    const repeatKey = target + '|' + version + '|query:' + query.normalize('NFKC').toLocaleLowerCase()
+      + '|context:' + (args.context_lines ?? 3);
+    if (repeatedReads(repeatKey) > 2) {
+      return errorResult(new Error('This exact focused read has already been returned twice without the file changing. Use the previous result or change the query.'));
+    }
+    const terms = tokenize(query);
+    const matches = await findTextMatches(target, query.normalize('NFKC').toLocaleLowerCase(), terms, DEFAULT_READ_MATCHES);
+    if (!matches.length) return textResult(display + '\nNo matching lines found for query: ' + query + '.');
+
     const context = Number.isInteger(args.context_lines) ? Math.min(10, Math.max(0, args.context_lines)) : 3;
     const groups = [];
     for (const match of matches) {
@@ -229,107 +317,154 @@ async function readTool(args) {
         groups.push({ firstMatch: match.lineNumber, lastMatch: match.lineNumber, matchLines: [match.lineNumber] });
       }
     }
-    const blocks = [];
-    let used = display.length + String(args.query).length + 80;
+    const sections = [];
+    let outputChars = display.length + query.length + 80;
+    let omittedSections = 0;
     for (const group of groups) {
       const first = Math.max(1, group.firstMatch - context);
-      const last = Math.min(lines.length, group.lastMatch + context);
-      const section = lines.slice(first - 1, last);
-      const block = 'Matched line' + (group.matchLines.length === 1 ? '' : 's') + ' ' + group.matchLines.join(', ')
-        + ' (excerpt ' + first + '-' + last + '):\n' + section.map((line, index) => String(first + index).padStart(5) + ' | ' + line).join('\n');
-      if (used + block.length > 8000) continue;
-      blocks.push(block);
-      used += block.length + 2;
+      const last = group.lastMatch + context;
+      const excerpt = await readFileRange(target, first, last, {
+        maxReadLines: last - first + 1,
+        maxReadChars: Math.min(settings.maxReadChars, MAX_FOCUSED_READ_CHARS),
+      });
+      const header = 'Matched line' + (group.matchLines.length === 1 ? '' : 's') + ' '
+        + group.matchLines.join(', ') + ' (excerpt ' + first + '-' + excerpt.endLine + '):';
+      const block = header + '\n' + excerpt.selected.join('\n');
+      const extra = block.length + (sections.length ? 2 : 0);
+      if (!excerpt.selected.length || outputChars + extra > MAX_FOCUSED_READ_CHARS) {
+        omittedSections += 1;
+        continue;
+      }
+      sections.push(block);
+      outputChars += extra;
     }
-    return textResult(display + '\nFocused results for "' + args.query + '" (' + matches.length
-      + ' matching lines):\n\n' + blocks.join('\n\n'));
+    if (!sections.length) {
+      return textResult(display + '\nMatches were found, but their surrounding lines exceed the focused-read output limit. Reduce context_lines or use an explicit line range.');
+    }
+    const note = omittedSections
+      ? '\n\n' + omittedSections + ' additional matching section(s) were omitted to keep this focused read under '
+        + MAX_FOCUSED_READ_CHARS.toLocaleString() + ' characters. Narrow the query or reduce context_lines.'
+      : '';
+    return textResult(display + '\nFocused results for "' + query + '" (' + matches.length
+      + ' matching lines):\n\n' + sections.join('\n\n') + note);
   }
+
   const first = args.start_line ?? 1;
   if (!Number.isInteger(first) || first < 1) throw new Error('start_line must be a positive integer.');
-  const lastRequested = args.end_line ?? (first + 99);
-  if (!Number.isInteger(lastRequested) || lastRequested < first) throw new Error('end_line must be greater than or equal to start_line.');
-  const implicit = args.end_line === undefined;
-  const maxLines = implicit ? Math.min(100, settings.maxReadLines) : settings.maxReadLines;
-  const maxChars = implicit ? Math.min(8000, settings.maxReadChars) : settings.maxReadChars;
-  const end = Math.min(lastRequested, first + maxLines - 1, lines.length);
-  const selected = [];
-  let chars = 0;
-  for (let i = first - 1; i < end; i += 1) {
-    const line = lines[i];
-    if (chars + line.length + 1 > maxChars) break;
-    selected.push(String(i + 1).padStart(5) + ' | ' + line);
-    chars += line.length + 1;
+  if (args.end_line !== undefined && (!Number.isInteger(args.end_line) || args.end_line < first)) {
+    throw new Error('end_line must be greater than or equal to start_line.');
   }
-  if (!selected.length && first <= lines.length) throw new Error('The requested first line exceeds the current character read limit.');
-  const actualEnd = first + selected.length - 1;
-  const notes = [];
-  if (actualEnd < lines.length) notes.push('More lines remain. The next line is ' + (actualEnd + 1) + '; the file contains ' + lines.length + ' lines.');
-  if (actualEnd < lastRequested && actualEnd < first + maxLines - 1) notes.push('The response reached the configured character limit; only complete lines were returned.');
-  if (implicit && actualEnd < lines.length) notes.push('This was a compact default read. Use query for a matching section or request an explicit line range for more context.');
-  return textResult(display + '\nLines ' + (selected.length ? first + '-' + actualEnd : 'none') + ' of ' + lines.length + ':\n'
-    + selected.join('\n') + (notes.length ? '\n\n' + notes.join(' ') : ''));
+  const implicitRead = args.end_line === undefined;
+  const readLimits = {
+    ...settings,
+    maxReadLines: implicitRead ? Math.min(settings.maxReadLines, DEFAULT_MAX_READ_LINES) : settings.maxReadLines,
+    maxReadChars: implicitRead ? Math.min(settings.maxReadChars, DEFAULT_MAX_READ_CHARS) : settings.maxReadChars,
+  };
+  const requestedLast = args.end_line ?? (first + readLimits.maxReadLines - 1);
+  const version = [info.size, info.mtimeMs, info.ctimeMs].join(':');
+  if (repeatedReads(target + '|' + version + '|' + first + '|' + requestedLast) > 2) {
+    return errorResult(new Error('Loop protection: this exact file range has already been returned twice without the file changing. Use the previous result or request a different range.'));
+  }
+  const result = await readFileRange(target, first, requestedLast, readLimits);
+  if (!result.selected.length) {
+    if (result.lineTooLong) {
+      return textResult(display + '\nLine ' + (result.blockedLine ?? first) + ' exceeds the current '
+        + readLimits.maxReadChars.toLocaleString() + '-character read limit. Increase the character limit or request a later line. No partial line was returned.');
+    }
+    return textResult(display + '\nNo lines returned. The file contains ' + result.totalLines
+      + ' lines; requested start_line ' + first + ' is past its end.');
+  }
+  const notices = [];
+  if (result.capped) notices.push('The request was capped at ' + readLimits.maxReadLines + ' lines.');
+  if (result.moreLines) notices.push('More lines remain. The next line is ' + result.nextLine + '; the file contains ' + result.totalLines + ' lines.');
+  if (result.lineTooLong) notices.push('Line ' + (result.blockedLine ?? result.nextLine) + ' alone exceeds the '
+    + readLimits.maxReadChars.toLocaleString() + '-character limit; no partial line was returned.');
+  else if (result.truncated) notices.push('The response reached the ' + readLimits.maxReadChars.toLocaleString()
+    + '-character output limit. Only complete lines were returned; continue at the reported next line.');
+  if (implicitRead && result.moreLines) notices.push('This was a compact default read. Use query to retrieve a matching section, or request an explicit line range for more context.');
+  if (result.indexFallback) notices.push('This very large file used sequential reading because a full line index would be too large to cache.');
+  const header = display + '\nLines ' + first + '-' + result.endLine + ' of '
+    + (result.totalLines ?? 'at least ' + result.endLine) + ':';
+  return textResult(header + '\n' + result.selected.join('\n') + (notices.length ? '\n\n' + notices.join(' ') : ''));
 }
+
 async function searchTool(args) {
   const settings = await currentSettings();
-  const query = String(args.query || '').trim();
-  if (!query) throw new Error('Search query is required.');
+  const query = typeof args.query === 'string' ? args.query.trim() : '';
+  if (!query || query.length > 200) throw new Error('Search query must contain 1 to 200 characters.');
   const start = await existingPath(args.path || '.', settings);
   const info = await stat(start);
   if (!info.isDirectory() && !info.isFile()) throw new Error('Search path must be a folder or regular file.');
-  const limit = Number.isInteger(args.limit) ? args.limit : 20;
-  if (limit < 1 || limit > 1000) throw new Error('Search result limit must be between 1 and 1,000.');
+  const limit = args.limit === undefined ? 20 : args.limit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_RESULTS) {
+    throw new Error('Search result limit must be between 1 and ' + MAX_SEARCH_RESULTS + '.');
+  }
+  if (repeatedSearches(start + '|' + query.toLocaleLowerCase() + '|' + limit) > 2) {
+    return errorResult(new Error('Loop protection: this exact search was already run twice recently. Use the previous results or change the search terms or folder.'));
+  }
   const needle = query.normalize('NFKC').toLocaleLowerCase();
   const terms = tokenize(query);
-  const results = [];
-  let filesVisited = 0, directoriesSkipped = 0, unreadable = 0, skippedType = 0;
-  const root = info.isDirectory() ? start : path.dirname(start);
-  const inspect = async (filePath, name) => {
-    filesVisited += 1;
-    const display = settings.accessMode === 'restricted' ? (path.relative(settings.allowedRoot, filePath) || name) : filePath;
+  const state = {
+    filesVisited: 0, directoriesSkipped: 0, filesSkippedByType: 0,
+    oversizedFilesSkipped: 0, unreadableFilesSkipped: 0,
+    resultLimit: limit, results: [], searchRoot: info.isDirectory() ? start : path.dirname(start),
+    resultLimitReached: false, fileLimitReached: false,
+  };
+  const inspectFile = async (filePath, name) => {
+    const display = settings.accessMode === 'restricted'
+      ? (path.relative(settings.allowedRoot, filePath) || path.basename(filePath))
+      : filePath;
     const lowerName = name.normalize('NFKC').toLocaleLowerCase();
     if (lowerName.includes(needle) || (terms.length > 1 && terms.every(term => lowerName.includes(term)))) {
-      results.push(display + ' [filename match]');
+      state.results.push(display + ' [filename match]');
       return;
     }
-    if (SKIP_EXTENSIONS.has(path.extname(name).toLowerCase())) { skippedType += 1; return; }
+    if (SKIP_EXTENSIONS.has(path.extname(name).toLowerCase())) {
+      state.filesSkippedByType += 1;
+      return;
+    }
     try {
       const fileInfo = await stat(filePath);
-      if (info.isDirectory() && fileInfo.size > 1_000_000) return;
-      const source = await readFile(filePath, 'utf8');
-      if (source.includes('\u0000')) { skippedType += 1; return; }
-      const matches = matchingLines(source, query, 3);
+      if (fileInfo.size > MAX_SEARCH_FILE_BYTES && info.isDirectory()) {
+        state.oversizedFilesSkipped += 1;
+        return;
+      }
+      const matches = await findTextMatches(filePath, needle, terms, 3);
       for (const match of matches) {
-        results.push(display + ':' + match.lineNumber + ': ' + match.snippet);
-        if (results.length >= limit) break;
+        state.results.push(display + ':' + match.lineNumber + ': ' + match.snippet);
+        if (state.results.length >= limit) break;
       }
-    } catch { unreadable += 1; }
+    } catch { state.unreadableFilesSkipped += 1; }
   };
-  const walk = async directory => {
-    let entries;
-    try { entries = await readdir(directory, { withFileTypes: true }); }
-    catch { directoriesSkipped += 1; return; }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (results.length >= limit) return;
-      if (entry.isSymbolicLink()) continue;
-      const fullPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (!SKIP_DIRECTORIES.has(entry.name)) await walk(fullPath);
-      } else if (entry.isFile()) {
-        await inspect(fullPath, entry.name);
-      }
-    }
-  };
-  if (info.isDirectory()) await walk(start);
-  else await inspect(start, path.basename(start));
-  const notes = ['Searched ' + filesVisited + ' files.'];
-  if (results.length >= limit) notes.push('Stopped after reaching the requested ' + limit + '-result limit; additional matches may exist.');
-  if (directoriesSkipped) notes.push('Skipped ' + directoriesSkipped + ' unreadable directories.');
-  if (skippedType) notes.push('Skipped ' + skippedType + ' binary or unsupported files.');
-  if (unreadable) notes.push('Could not read ' + unreadable + ' files.');
+  if (info.isDirectory()) await walkFiles(start, state, inspectFile);
+  else {
+    state.filesVisited = 1;
+    await inspectFile(start, path.basename(start));
+  }
+  if (state.results.length >= limit) state.resultLimitReached = true;
+  const includedResults = [];
+  let outputChars = 0;
+  let omittedResults = 0;
+  for (const result of state.results) {
+    const extra = result.length + (includedResults.length ? 1 : 0);
+    if (outputChars + extra > MAX_SEARCH_CHARS) { omittedResults += 1; continue; }
+    includedResults.push(result);
+    outputChars += extra;
+  }
+  const output = includedResults.length ? includedResults.join('\n')
+    : (state.results.length ? 'Matches were found, but the first result exceeds the output limit.' : 'No matches found.');
+  const notes = ['Searched ' + state.filesVisited + ' files.'];
+  if (state.resultLimitReached) notes.push('Stopped after reaching the requested ' + limit + '-result limit; additional matches may exist.');
+  if (state.fileLimitReached) notes.push('Stopped after inspecting ' + MAX_SEARCH_FILES.toLocaleString() + ' files; additional matches may exist.');
+  if (omittedResults) notes.push('Omitted ' + omittedResults + ' additional matches to keep the response within the output limit.');
+  if (state.directoriesSkipped) notes.push('Skipped ' + state.directoriesSkipped + ' unreadable directories.');
+  if (state.filesSkippedByType) notes.push('Skipped ' + state.filesSkippedByType + ' binary or unsupported file types.');
+  if (state.oversizedFilesSkipped) notes.push('Skipped ' + state.oversizedFilesSkipped + ' files larger than 1 MB during recursive content searching; matching filenames are still reported. Explicitly selected files are streamed regardless of size.');
+  if (state.unreadableFilesSkipped) notes.push('Could not read ' + state.unreadableFilesSkipped + ' files.');
   if (info.isFile()) notes.push('Search was limited to the explicitly selected file.');
-  return textResult((results.length ? results.join('\n') : 'No matches found.') + '\n\n' + notes.join(' '));
+  return textResult(output + '\n\n' + notes.join(' '));
 }
+
 async function editTool(args) {
   const settings = await currentSettings();
   if (settings.permissionMode !== 'operator') throw new Error('Workspace is in Safe Mode. Switch to Operator Mode before making changes.');
@@ -340,6 +475,7 @@ async function editTool(args) {
     const info = await stat(target);
     if (!info.isFile()) throw new Error('Delete currently supports files only; folders cannot be deleted.');
     await rm(target);
+    invalidateLineIndex(target);
     return textResult('Deleted ' + target + '.');
   }
   if (operation === 'move' || operation === 'rename') {
@@ -353,6 +489,8 @@ async function editTool(args) {
     const target = await newPath(destination, settings);
     if (existsSync(target)) throw new Error('The destination already exists; no file was moved or overwritten.');
     await rename(source, target);
+    invalidateLineIndex(source);
+    invalidateLineIndex(target);
     return textResult((operation === 'rename' ? 'Renamed' : 'Moved') + ' file to ' + target + '.');
   }
   const target = await newPath(requested, settings);
@@ -363,6 +501,7 @@ async function editTool(args) {
   if (operation === 'create') {
     if (typeof args.content !== 'string') throw new Error('content is required for create.');
     await writeFile(target, args.content, { encoding: 'utf8', flag: 'wx' });
+    invalidateLineIndex(target);
     return textResult('Created ' + target + '.');
   }
   if (operation === 'overwrite') {
@@ -370,6 +509,7 @@ async function editTool(args) {
     const existing = await existingPath(requested, settings);
     if (!(await stat(existing)).isFile()) throw new Error('Overwrite only supports existing files.');
     await writeFile(existing, args.content, 'utf8');
+    invalidateLineIndex(existing);
     return textResult('Overwrote ' + existing + '.');
   }
   if (operation === 'replace') {
@@ -382,6 +522,7 @@ async function editTool(args) {
     if (first < 0) throw new Error('The exact text to replace was not found; no changes were made.');
     if (original.indexOf(args.find, first + args.find.length) >= 0) throw new Error('The text occurs more than once; provide a more specific passage. No changes were made.');
     await writeFile(existing, original.slice(0, first) + args.replacement + original.slice(first + args.find.length), 'utf8');
+    invalidateLineIndex(existing);
     return textResult('Updated one matching passage in ' + existing + '.');
   }
   throw new Error('Unsupported edit operation.');
@@ -453,6 +594,13 @@ async function webSearchTool(args) {
   return textResult('Web search results for "' + query + '":\n\n' + results.map((item, index) =>
     (index + 1) + '. ' + item.title + '\n   ' + item.url + (item.snippet ? '\n   ' + item.snippet : '')
   ).join('\n\n'));
+}
+
+export async function listWorkspaceTools() {
+  const settings = await currentSettings();
+  return settings.permissionMode === 'operator'
+    ? workspaceTools
+    : workspaceTools.filter(tool => tool.name !== 'edit');
 }
 
 export async function handleWorkspaceTool(name, args = {}) {
